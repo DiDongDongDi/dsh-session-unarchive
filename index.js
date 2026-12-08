@@ -57,7 +57,26 @@ function writeJson(res, status, payload) {
   res.end(body);
 }
 
-/** 从各种可能的 DSH 消息/内容块结构中提取可读文本。 */
+/** 判断一条消息内容中是否包含工具调用块。 */
+function containsToolCall(value, depth = 0) {
+  if (depth > 5 || value === null || value === undefined || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => containsToolCall(item, depth + 1));
+  }
+  const kind = String(value.type ?? value.kind ?? '').toLowerCase();
+  if (kind === 'tool_use' || kind === 'tool-call' || kind === 'tool_call' || kind === 'function_call') {
+    return true;
+  }
+  if (Array.isArray(value.tool_calls) && value.tool_calls.length > 0) return true;
+  if (Array.isArray(value.toolCalls) && value.toolCalls.length > 0) return true;
+  if (Array.isArray(value.content)) return containsToolCall(value.content, depth + 1);
+  if (Array.isArray(value.parts)) return containsToolCall(value.parts, depth + 1);
+  if (value.message && typeof value.message === 'object') return containsToolCall(value.message, depth + 1);
+  if (value.data && typeof value.data === 'object') return containsToolCall(value.data, depth + 1);
+  return false;
+}
+
+/** 从各种可能的 DSH 消息/内容块结构中提取纯文本（忽略工具调用、工具结果与思考过程）。 */
 function extractTextFromValue(value, depth = 0) {
   if (depth > 6 || value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
@@ -65,16 +84,12 @@ function extractTextFromValue(value, depth = 0) {
     const parts = [];
     for (const item of value) {
       if (item && typeof item === 'object') {
-        const kind = item.type ?? item.kind;
-        if (kind === 'tool_use' || kind === 'tool-call' || kind === 'tool_call') {
-          const name = item.name ?? item.toolName ?? 'tool';
-          parts.push(`[工具调用: ${name}]`);
-          continue;
-        }
-        if (kind === 'tool_result' || kind === 'tool-result') {
-          continue;
-        }
-        if (kind === 'thinking' || kind === 'reasoning') {
+        const kind = String(item.type ?? item.kind ?? '').toLowerCase();
+        if (
+          kind === 'tool_use' || kind === 'tool-call' || kind === 'tool_call' ||
+          kind === 'function_call' || kind === 'tool_result' || kind === 'tool-result' ||
+          kind === 'thinking' || kind === 'reasoning' || kind === 'redacted_thinking'
+        ) {
           continue;
         }
       }
@@ -84,6 +99,14 @@ function extractTextFromValue(value, depth = 0) {
     return parts.join('\n').trim();
   }
   if (typeof value === 'object') {
+    const kind = String(value.type ?? value.kind ?? '').toLowerCase();
+    if (
+      kind === 'tool_use' || kind === 'tool-call' || kind === 'tool_call' ||
+      kind === 'function_call' || kind === 'tool_result' || kind === 'tool-result' ||
+      kind === 'thinking' || kind === 'reasoning' || kind === 'redacted_thinking'
+    ) {
+      return '';
+    }
     if (typeof value.text === 'string') return value.text;
     if (typeof value.content === 'string') return value.content;
     if (Array.isArray(value.content)) return extractTextFromValue(value.content, depth + 1);
@@ -95,7 +118,11 @@ function extractTextFromValue(value, depth = 0) {
   return '';
 }
 
-/** 从 readSurface / readSession 快照中提取只读预览消息列表。 */
+/**
+ * 从 readSurface / readSession 快照中提取只读预览消息列表：
+ *   - 保留用户消息；
+ *   - 每轮对话只保留 AI 给用户的最终回复，跳过工具调用、工具结果和思考过程。
+ */
 function extractPreviewMessages(snapshot) {
   const rawList =
     (Array.isArray(snapshot?.surface?.messages) && snapshot.surface.messages) ||
@@ -105,6 +132,18 @@ function extractPreviewMessages(snapshot) {
     [];
 
   const messages = [];
+  let pendingFinalAssistant = null;
+  let pendingFallbackAssistant = null;
+
+  const flushAssistant = () => {
+    const chosen = pendingFinalAssistant ?? pendingFallbackAssistant;
+    if (chosen !== null) {
+      messages.push(chosen);
+    }
+    pendingFinalAssistant = null;
+    pendingFallbackAssistant = null;
+  };
+
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const payload = item.event ?? item.data ?? item;
@@ -124,17 +163,32 @@ function extractPreviewMessages(snapshot) {
     }
     if (role === null) continue;
 
-    const text = extractTextFromValue(payload?.content ?? payload?.message ?? payload ?? item);
+    const text = extractTextFromValue(payload?.content ?? payload?.message ?? payload ?? item).trim();
     if (!text) continue;
 
     const timestamp = item.timestamp ?? item.createdAt ?? payload?.timestamp ?? null;
-    const prev = messages[messages.length - 1];
-    if (prev && prev.role === role) {
-      prev.text = `${prev.text}\n\n${text}`;
+
+    if (role === 'user') {
+      flushAssistant();
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === 'user') {
+        prev.text = `${prev.text}\n\n${text}`;
+      } else {
+        messages.push({ role: 'user', text, timestamp });
+      }
     } else {
-      messages.push({ role, text, timestamp });
+      const hasToolCall = containsToolCall(payload);
+      if (!hasToolCall) {
+        // 不含工具调用的助手消息视为最终回复（同轮次多条则保留最后一条）
+        pendingFinalAssistant = { role: 'assistant', text, timestamp };
+      } else {
+        // 带工具调用的中间消息仅作兜底（万一整轮没有无工具调用的收尾回复）
+        pendingFallbackAssistant = { role: 'assistant', text, timestamp };
+      }
     }
   }
+
+  flushAssistant();
   return messages;
 }
 

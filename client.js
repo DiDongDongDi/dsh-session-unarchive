@@ -30,7 +30,12 @@ window.__ModuleLoader__.load({
 				".dsh-unarchive-trigger:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}",
 				".dsh-unarchive-row:hover{background:var(--dsw-alias-interactive-bg-hover)!important}",
 				".dsh-unarchive-restore:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important;border-color:var(--dsw-alias-border-l3)!important}",
-				".dsh-unarchive-close:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}"
+				".dsh-unarchive-close:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}",
+				".dsh-unarchive-scroll{scrollbar-width:auto;scrollbar-color:var(--dsw-alias-border-l3) transparent}",
+				".dsh-unarchive-scroll::-webkit-scrollbar{width:10px;height:10px}",
+				".dsh-unarchive-scroll::-webkit-scrollbar-track{background:transparent}",
+				".dsh-unarchive-scroll::-webkit-scrollbar-thumb{background:var(--dsw-alias-border-l3);border-radius:999px;border:2px solid transparent;background-clip:content-box}",
+				".dsh-unarchive-scroll::-webkit-scrollbar-thumb:hover{background:var(--dsw-alias-label-secondary);border:2px solid transparent;background-clip:content-box}"
 			].join("\n");
 		}
 
@@ -183,6 +188,7 @@ window.__ModuleLoader__.load({
 			const [loading, setLoading] = useState(true);
 			const [messages, setMessages] = useState([]);
 			const [loadError, setLoadError] = useState(null);
+			const scrollRef = useRef(null);
 
 			useEffect(() => {
 				let cancelled = false;
@@ -204,6 +210,16 @@ window.__ModuleLoader__.load({
 				return () => { cancelled = true; };
 			}, [session.id]);
 
+			// 消息加载完成后自动滚动到最底部，直接看到最近的对话。
+			useEffect(() => {
+				if (loading || messages.length === 0) return;
+				const el = scrollRef.current;
+				if (el === null) return;
+				requestAnimationFrame(() => {
+					el.scrollTop = el.scrollHeight;
+				});
+			}, [loading, messages]);
+
 			useEffect(() => {
 				const onKeyDown = (e) => {
 					if (e.key === "Escape") onClose();
@@ -211,6 +227,58 @@ window.__ModuleLoader__.load({
 				window.addEventListener("keydown", onKeyDown);
 				return () => window.removeEventListener("keydown", onKeyDown);
 			}, [onClose]);
+
+			/** 轻量渲染行内代码与加粗，保持纯 React 元素无 innerHTML。 */
+			const renderInline = (text, keyPrefix) => {
+				const tokens = String(text).split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+				return tokens.map((part, idx) => {
+					if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+						return h("code", {
+							key: `${keyPrefix}-${idx}`,
+							style: {
+								padding: "1px 5px",
+								borderRadius: 4,
+								background: "var(--dsw-alias-bg-module-platform)",
+								fontFamily: "var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+								fontSize: "0.9em"
+							}
+						}, part.slice(1, -1));
+					}
+					if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+						return h("strong", { key: `${keyPrefix}-${idx}`, style: { fontWeight: 600 } }, part.slice(2, -2));
+					}
+					return part;
+				});
+			};
+
+			/** 轻量渲染助手回复（代码块 + 段落），贴近 DSH 原生消息风格。 */
+			const renderAssistantText = (text) => {
+				const segments = String(text).split(/(```[\s\S]*?```)/g);
+				return segments.map((seg, i) => {
+					if (seg.startsWith("```") && seg.endsWith("```")) {
+						const inner = seg.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\n/, "");
+						return h("pre", {
+							key: `code-${i}`,
+							style: {
+								margin: "8px 0",
+								padding: "10px 12px",
+								borderRadius: 10,
+								background: "var(--dsw-alias-bg-module-platform)",
+								border: "1px solid var(--dsw-alias-border-l1)",
+								overflowX: "auto",
+								fontFamily: "var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+								fontSize: 12,
+								lineHeight: 1.55
+							}
+						}, h("code", null, inner));
+					}
+					if (!seg) return null;
+					return h("div", {
+						key: `txt-${i}`,
+						style: { whiteSpace: "pre-wrap", wordBreak: "break-word" }
+					}, renderInline(seg, `in-${i}`));
+				});
+			};
 
 			let body;
 			if (loading) {
@@ -231,42 +299,41 @@ window.__ModuleLoader__.load({
 					style: {
 						display: "flex",
 						flexDirection: "column",
-						gap: 12,
-						padding: "16px 20px"
+						gap: 18,
+						padding: "20px 24px"
 					}
 				}, messages.map((msg, idx) => {
 					const isUser = msg.role === "user";
+					if (isUser) {
+						return h("div", {
+							key: idx,
+							style: { display: "flex", justifyContent: "flex-end" }
+						},
+							h("div", {
+								style: {
+									maxWidth: "80%",
+									padding: "10px 14px",
+									borderRadius: 14,
+									background: "var(--dsw-alias-bg-module-platform)",
+									color: "var(--dsw-alias-label-primary)",
+									fontSize: 14,
+									lineHeight: 1.65,
+									whiteSpace: "pre-wrap",
+									wordBreak: "break-word",
+									userSelect: "text"
+								}
+							}, msg.text));
+					}
 					return h("div", {
 						key: idx,
 						style: {
-							display: "flex",
-							flexDirection: "column",
-							alignItems: isUser ? "flex-end" : "flex-start",
-							gap: 4
+							width: "100%",
+							color: "var(--dsw-alias-label-primary)",
+							fontSize: 14,
+							lineHeight: 1.7,
+							userSelect: "text"
 						}
-					},
-						h("span", {
-							style: {
-								fontSize: 11,
-								color: "var(--dsw-alias-label-secondary)",
-								padding: "0 4px"
-							}
-						}, isUser ? t("role.user") : t("role.assistant")),
-						h("div", {
-							style: {
-								maxWidth: "88%",
-								padding: "10px 14px",
-								borderRadius: 12,
-								border: "1px solid var(--dsw-alias-border-l1)",
-								background: isUser ? "var(--dsw-alias-bg-module-platform)" : "var(--dsw-alias-bg-layer-1)",
-								color: "var(--dsw-alias-label-primary)",
-								fontSize: 13,
-								lineHeight: 1.6,
-								whiteSpace: "pre-wrap",
-								wordBreak: "break-word",
-								userSelect: "text"
-							}
-						}, msg.text));
+					}, renderAssistantText(msg.text));
 				}));
 			}
 
@@ -361,7 +428,9 @@ window.__ModuleLoader__.load({
 					),
 					// Body
 					h("div", {
-						style: { flex: 1, minHeight: 0, overflowY: "auto" }
+						ref: scrollRef,
+						className: "dsh-unarchive-scroll",
+						style: { flex: 1, minHeight: 0, overflowY: "scroll" }
 					}, body),
 					// Footer
 					h("div", {
