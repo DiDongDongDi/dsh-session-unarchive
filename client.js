@@ -1,14 +1,20 @@
 // dsh-session-unarchive — client half（纯插件实现，零文件补丁）
 //
-// 在侧栏底部（sidebar.footer.action，replaceRisk: none）注册「已归档」按钮，
-// 点击展开浮层面板，列出已归档会话并提供「恢复」操作。
+// 1. 在侧栏底部（sidebar.footer.action，replaceRisk: none）注册「已归档」按钮，
+//    点击展开浮层面板，列出已归档会话：
+//    - 点击会话行可直接预览会话内容（不恢复归档状态）；
+//    - 点击「恢复」按钮将归档会话恢复到工作区列表。
+// 2. 在 conversation.composer chain slot 注册只读接管条：
+//    - 当用户正在查看已归档会话时，替换底部输入框为只读提示 + 「恢复并继续对话」按钮；
+//    - 只有在用户需要发送新消息时，点击恢复即可解除归档并立即恢复原输入框。
 //
 // 数据通路：
 //   - 已归档集合：useWorkspaces((s) => s.archivedSessionIds)（standardProps 注入，
 //     client-runtime store，随 host/archived-sessions-changed 事件自动同步）
 //   - 会话标题：useSessions((s) => s)（SessionListState.byId[id].displayTitle）
+//   - 打开预览：ctx.get("uiWorkspace").openSession(sessionId)
 //   - 恢复动作：fetch POST /api/session-unarchive/restore（host 端 webServer 路由）
-//     成功后无需本地刷新——host 端 setState 广播事件 → store 更新 → 列表自动消失
+//     成功后无需本地刷新——host 端 setState 广播事件 → store 更新 → 列表与输入区自动同步
 //
 // 本 bundle 为预构建 CJS 格式（dsh 的 client module 系统约定），只依赖平台
 // seed word `react`，不依赖任何其他插件的 client bundle。
@@ -22,14 +28,19 @@ window.__ModuleLoader__.load({
 		const { createElement: h, Fragment, useEffect, useMemo, useRef, useState } = react;
 
 		// hover 等内联 style 无法表达的状态，注入一段小样式（dsh client 插件惯例）。
-		if (typeof document !== "undefined" && document.querySelector('style[data-plugin-css="dsh-session-unarchive"]') === null) {
-			const tag = document.createElement("style");
-			tag.setAttribute("data-plugin-css", "dsh-session-unarchive");
+		if (typeof document !== "undefined") {
+			let tag = document.querySelector('style[data-plugin-css="dsh-session-unarchive"]');
+			if (tag === null) {
+				tag = document.createElement("style");
+				tag.setAttribute("data-plugin-css", "dsh-session-unarchive");
+				document.head.appendChild(tag);
+			}
 			tag.textContent = [
 				".dsh-unarchive-trigger:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}",
-				".dsh-unarchive-restore:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}"
+				".dsh-unarchive-row:hover{background:var(--dsw-alias-interactive-bg-hover)!important}",
+				".dsh-unarchive-restore:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important;border-color:var(--dsw-alias-border-l3)!important}",
+				".dsh-unarchive-readonly-btn:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important;border-color:var(--dsw-alias-border-l3)!important}"
 			].join("\n");
-			document.head.appendChild(tag);
 		}
 
 		const NS = "sessionUnarchive";
@@ -40,7 +51,11 @@ window.__ModuleLoader__.load({
 			"restore": "恢复",
 			"restoring": "恢复中…",
 			"restore.error": "恢复失败",
-			"search.placeholder": "搜索已归档会话"
+			"search.placeholder": "搜索已归档会话",
+			"preview.hint": "点击查看会话内容",
+			"readonly.title": "此会话已归档（只读预览）",
+			"readonly.body": "可直接查看历史内容；如需发送新消息，请先恢复会话。",
+			"readonly.restore": "恢复并继续对话"
 		};
 		const en = {
 			"footer.action": "Archived",
@@ -49,8 +64,25 @@ window.__ModuleLoader__.load({
 			"restore": "Restore",
 			"restoring": "Restoring…",
 			"restore.error": "Restore failed",
-			"search.placeholder": "Search archived sessions"
+			"search.placeholder": "Search archived sessions",
+			"preview.hint": "Click to view session",
+			"readonly.title": "This session is archived (read-only)",
+			"readonly.body": "You can browse messages here. Restore the session to send new messages.",
+			"readonly.restore": "Restore to reply"
 		};
+
+		async function postRestore(sessionId) {
+			const response = await fetch("/api/session-unarchive/restore", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ sessionId })
+			});
+			const payload = await response.json();
+			if (!response.ok || payload?.ok !== true) {
+				throw new Error(payload?.error ?? `HTTP ${response.status}`);
+			}
+			return payload;
+		}
 
 		/** 归档箱图标（内联 SVG，避免依赖 primitives bundle）。 */
 		function ArchiveIcon({ size = 14 }) {
@@ -86,237 +118,334 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 侧栏底部「已归档」按钮 + 展开面板。
-		 * @param props.wide - 侧栏宽/rail 状态（owner share）。
-		 * @param props.useSessions - standardProps：会话列表 store hook。
-		 * @param props.useWorkspaces - standardProps：workspace store hook。
-		 * @param props.t - locale seat（register 时声明 locale: NS）。
+		 * 创建侧栏底部「已归档」按钮 + 展开面板组件。
+		 * @param openSession - 打开会话预览（不恢复归档状态）。
 		 */
-		function ArchivedPanel({ wide, useSessions, useWorkspaces, t }) {
-			const archivedIds = useWorkspaces((state) => state.archivedSessionIds);
-			const sessions = useSessions((state) => state);
-			const [open, setOpen] = useState(false);
-			const [busyId, setBusyId] = useState(null);
-			const [error, setError] = useState(null);
-			const [query, setQuery] = useState("");
-			const rootRef = useRef(null);
-			const [anchor, setAnchor] = useState(null);
+		function createArchivedPanel(openSession) {
+			return function ArchivedPanel({ wide, useSessions, useWorkspaces, t }) {
+				const archivedIds = useWorkspaces((state) => state.archivedSessionIds);
+				const sessions = useSessions((state) => state);
+				const [open, setOpen] = useState(false);
+				const [busyId, setBusyId] = useState(null);
+				const [error, setError] = useState(null);
+				const [query, setQuery] = useState("");
+				const rootRef = useRef(null);
+				const [anchor, setAnchor] = useState(null);
 
-			const rows = useMemo(() => {
-				const set = new Set(archivedIds ?? []);
-				const out = [];
-				for (const id of sessions.ids) {
-					const summary = sessions.byId[id];
-					if (summary !== void 0 && !summary.blank && summary.origin !== "subagent" && set.has(id)) {
-						out.push({
-							id,
-							title: summary.displayTitle ?? summary.title ?? id,
-							updatedAt: summary.updatedAt ?? 0
-						});
+				const rows = useMemo(() => {
+					const set = new Set(archivedIds ?? []);
+					const out = [];
+					for (const id of sessions.ids) {
+						const summary = sessions.byId[id];
+						if (summary !== void 0 && !summary.blank && summary.origin !== "subagent" && set.has(id)) {
+							out.push({
+								id,
+								title: summary.displayTitle ?? summary.title ?? id,
+								updatedAt: summary.updatedAt ?? 0
+							});
+						}
 					}
+					out.sort((a, b) => b.updatedAt - a.updatedAt);
+					return out;
+				}, [sessions, archivedIds]);
+
+				// 全部恢复（或面板打开期间列表被外部清空）时自动收起。
+				useEffect(() => {
+					if (open && rows.length === 0 && (archivedIds ?? []).length === 0) setOpen(false);
+				}, [open, rows, archivedIds]);
+
+				// 打开时计算锚点：面板左缘贴按钮左缘（侧栏在左侧，向右展开），
+				// 底缘在按钮上方 8px。按钮在屏幕左侧，left 锚定保证面板整体在视口内。
+				useEffect(() => {
+					if (!open) return;
+					const el = rootRef.current;
+					if (el === null) return;
+					const rect = el.getBoundingClientRect();
+					setAnchor({ left: Math.max(8, rect.left), bottom: window.innerHeight - rect.top + 8 });
+				}, [open]);
+
+				const restore = async (sessionId) => {
+					if (busyId !== null) return;
+					setBusyId(sessionId);
+					setError(null);
+					try {
+						await postRestore(sessionId);
+						// 成功后不手动刷新：host 广播 host/archived-sessions-changed →
+						// workspace store 更新 → rows 自动收缩；全部恢复后面板自动收起。
+					} catch (cause) {
+						setError(`${t("restore.error")}: ${cause instanceof Error ? cause.message : String(cause)}`);
+					} finally {
+						setBusyId(null);
+					}
+				};
+
+				const preview = (sessionId) => {
+					if (typeof openSession === "function") {
+						openSession(sessionId);
+						setOpen(false);
+					}
+				};
+
+				const trimmed = query.trim().toLowerCase();
+				const visible = trimmed === "" ? rows : rows.filter((row) => row.title.toLowerCase().includes(trimmed));
+
+				const buttonStyle = {
+					cursor: "pointer",
+					height: wide ? 42 : 36,
+					width: wide ? "100%" : 36,
+					color: "var(--dsw-alias-label-secondary)",
+					background: "transparent",
+					border: "none",
+					borderRadius: wide ? 12 : "50%",
+					padding: wide ? "0 10px 0 8px" : "0",
+					display: "inline-flex",
+					alignItems: "center",
+					justifyContent: wide ? "flex-start" : "center",
+					gap: 6,
+					fontSize: 12,
+					lineHeight: "18px",
+					flex: "none",
+					whiteSpace: "nowrap",
+					boxSizing: "border-box"
+				};
+
+				const panelStyle = {
+					position: "fixed",
+					zIndex: 60,
+					width: 288,
+					maxWidth: "calc(100vw - 16px)",
+					left: anchor?.left ?? 12,
+					bottom: anchor?.bottom ?? 48,
+					background: "var(--dsw-alias-bg-layer-2)",
+					color: "var(--dsw-alias-label-primary)",
+					border: "1px solid var(--dsw-alias-border-l2)",
+					borderRadius: 12,
+					boxShadow: "0 8px 24px rgba(0, 0, 0, 0.12)",
+					overflow: "hidden",
+					display: "flex",
+					flexDirection: "column"
+				};
+
+				// —— 组装面板内容（中间变量，避免深度嵌套）——
+				let panelBody;
+				if (rows.length === 0) {
+					panelBody = h("div", {
+						style: { padding: "14px 12px", fontSize: 12, color: "var(--dsw-alias-label-secondary)" }
+					}, t("panel.empty"));
+				} else {
+					const listItems = visible.map((row) => h("div", {
+						key: row.id,
+						className: "dsh-unarchive-row",
+						role: "button",
+						tabIndex: 0,
+						title: `${row.title} — ${t("preview.hint")}`,
+						onClick: () => preview(row.id),
+						onKeyDown: (e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								preview(row.id);
+							}
+						},
+						style: {
+							display: "flex", alignItems: "center", gap: 6,
+							padding: "6px 8px", borderRadius: 8,
+							fontSize: 12,
+							cursor: typeof openSession === "function" ? "pointer" : "default",
+							transition: "background 120ms ease"
+						}
+					},
+						h("span", {
+							style: {
+								flex: 1, minWidth: 0,
+								whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+								color: "var(--dsw-alias-label-primary)"
+							}
+						}, row.title),
+						h("button", {
+							type: "button",
+							disabled: busyId !== null,
+							className: "dsh-unarchive-restore",
+							"data-unarchive-restore": row.id,
+							style: {
+								cursor: busyId === null ? "pointer" : "default",
+								flex: "none",
+								display: "inline-flex", alignItems: "center", gap: 4,
+								padding: "3px 8px",
+								borderRadius: 6,
+								border: "1px solid var(--dsw-alias-border-l2)",
+								background: "transparent",
+								color: "var(--dsw-alias-label-secondary)",
+								fontSize: 11,
+								transition: "background 120ms ease, color 120ms ease, border-color 120ms ease"
+							},
+							onClick: (e) => {
+								e.stopPropagation();
+								restore(row.id);
+							}
+						},
+							h(RestoreIcon, { size: 12 }),
+							h("span", null, busyId === row.id ? t("restoring") : t("restore")))));
+					const empty = visible.length === 0
+						? h("div", { style: { padding: "10px 8px", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+							t("panel.empty"))
+						: null;
+					panelBody = h("div", {
+						style: {
+							maxHeight: "min(45vh, 380px)",
+							overflowY: "auto",
+							padding: "0 6px 8px",
+							display: "flex",
+							flexDirection: "column",
+							gap: 2
+						}
+					}, empty, listItems);
 				}
-				out.sort((a, b) => b.updatedAt - a.updatedAt);
-				return out;
-			}, [sessions, archivedIds]);
 
-			// 全部恢复（或面板打开期间列表被外部清空）时自动收起。
-			useEffect(() => {
-				if (open && rows.length === 0 && (archivedIds ?? []).length === 0) setOpen(false);
-			}, [open, rows, archivedIds]);
+				const searchBox = rows.length > 0
+					? h("input", {
+						type: "text",
+						value: query,
+						placeholder: t("search.placeholder"),
+						"aria-label": t("search.placeholder"),
+						style: {
+							margin: "0 10px 8px",
+							padding: "6px 10px",
+							borderRadius: 8,
+							border: "1px solid var(--dsw-alias-border-l1)",
+							background: "var(--dsw-alias-bg-module-platform)",
+							color: "var(--dsw-alias-label-primary)",
+							fontSize: 12,
+							outline: "none"
+						},
+						onChange: (e) => setQuery(e.target.value),
+						onKeyDown: (e) => { if (e.key === "Escape") setQuery(""); }
+					})
+					: null;
 
-			// 打开时计算锚点：面板左缘贴按钮左缘（侧栏在左侧，向右展开），
-			// 底缘在按钮上方 8px。按钮在屏幕左侧，left 锚定保证面板整体在视口内。
-			useEffect(() => {
-				if (!open) return;
-				const el = rootRef.current;
-				if (el === null) return;
-				const rect = el.getBoundingClientRect();
-				setAnchor({ left: Math.max(8, rect.left), bottom: window.innerHeight - rect.top + 8 });
-			}, [open]);
+				const header = h("div", {
+					style: {
+						display: "flex", alignItems: "center", justifyContent: "space-between",
+						padding: "10px 12px", fontSize: 13, fontWeight: 600
+					}
+				},
+					h("span", null, t("panel.title")),
+					h("span", {
+						style: { color: "var(--dsw-alias-label-secondary)", fontSize: 12, fontWeight: 400 }
+					}, rows.length === 0 ? "" : `${rows.length}`));
 
-			const restore = async (sessionId) => {
-				if (busyId !== null) return;
-				setBusyId(sessionId);
+				const panel = open ? h("div", {
+					style: panelStyle,
+					"data-unarchive-panel": true,
+					role: "dialog",
+					"aria-label": t("panel.title")
+				}, header, searchBox, panelBody,
+					error !== null && h("div", {
+						role: "alert",
+						style: { padding: "8px 12px", fontSize: 12, color: "var(--dsw-alias-state-error-primary)" }
+					}, error)) : null;
+
+				return h(Fragment, null,
+					open && h("div", {
+						style: { position: "fixed", inset: 0, zIndex: 59, background: "transparent" },
+						onClick: () => setOpen(false)
+					}),
+					h("button", {
+						ref: rootRef,
+						type: "button",
+						style: buttonStyle,
+						className: "dsh-unarchive-trigger",
+						title: t("footer.action"),
+						"aria-label": t("footer.action"),
+						"aria-expanded": open,
+						"data-unarchive-trigger": true,
+						onClick: () => setOpen((v) => !v)
+					}, h(ArchiveIcon, { size: wide ? 14 : 16 }),
+						wide && h("span", null, `${t("footer.action")}${rows.length > 0 ? ` · ${rows.length}` : ""}`)),
+					panel
+				);
+			};
+		}
+
+		/**
+		 * 已归档会话只读提示条：在 conversation.composer chain slot 中接管底部输入区，
+		 * 允许用户自由浏览历史消息，只有在需要发送新消息时才点击恢复。
+		 */
+		function ArchivedReadOnlyComposer({ matched, t }) {
+			const [busy, setBusy] = useState(false);
+			const [error, setError] = useState(null);
+			const sessionId = matched?.sessionId;
+
+			const handleRestore = async () => {
+				if (busy || typeof sessionId !== "string") return;
+				setBusy(true);
 				setError(null);
 				try {
-					const response = await fetch("/api/session-unarchive/restore", {
-						method: "POST",
-						headers: { "content-type": "application/json" },
-						body: JSON.stringify({ sessionId })
-					});
-					const payload = await response.json();
-					if (!response.ok || payload?.ok !== true) {
-						throw new Error(payload?.error ?? `HTTP ${response.status}`);
-					}
-					// 成功后不手动刷新：host 广播 host/archived-sessions-changed →
-					// workspace store 更新 → rows 自动收缩；全部恢复后面板自动收起。
+					await postRestore(sessionId);
 				} catch (cause) {
 					setError(`${t("restore.error")}: ${cause instanceof Error ? cause.message : String(cause)}`);
 				} finally {
-					setBusyId(null);
+					setBusy(false);
 				}
 			};
 
-			const trimmed = query.trim().toLowerCase();
-			const visible = trimmed === "" ? rows : rows.filter((row) => row.title.toLowerCase().includes(trimmed));
-
-			const buttonStyle = {
-				cursor: "pointer",
-				height: wide ? 42 : 36,
-				width: wide ? "100%" : 36,
-				color: "var(--dsw-alias-label-secondary)",
-				background: "transparent",
-				border: "none",
-				borderRadius: wide ? 12 : "50%",
-				padding: wide ? "0 10px 0 8px" : "0",
-				display: "inline-flex",
-				alignItems: "center",
-				justifyContent: wide ? "flex-start" : "center",
-				gap: 6,
-				fontSize: 12,
-				lineHeight: "18px",
-				flex: "none",
-				whiteSpace: "nowrap",
-				boxSizing: "border-box"
-			};
-
-			const panelStyle = {
-				position: "fixed",
-				zIndex: 60,
-				width: 280,
-				maxWidth: "calc(100vw - 16px)",
-				left: anchor?.left ?? 12,
-				bottom: anchor?.bottom ?? 48,
-				background: "var(--dsw-alias-bg-overlay)",
-				color: "var(--dsw-alias-label-primary)",
-				border: "1px solid var(--dsw-alias-border-l2)",
-				borderRadius: 12,
-				boxShadow: "0 8px 28px rgba(0,0,0,.28)",
-				overflow: "hidden",
-				display: "flex",
-				flexDirection: "column"
-			};
-
-			// —— 组装面板内容（中间变量，避免深度嵌套）——
-			let panelBody;
-			if (rows.length === 0) {
-				panelBody = h("div", {
-					style: { padding: "14px 12px", fontSize: 12, color: "var(--dsw-alias-label-secondary)" }
-				}, t("panel.empty"));
-			} else {
-				const listItems = visible.map((row) => h("div", {
-					key: row.id,
-					style: {
-						display: "flex", alignItems: "center", gap: 6,
-						padding: "5px 8px", borderRadius: 8,
-						fontSize: 12
-					}
+			return h("div", {
+				role: "status",
+				"data-unarchive-readonly-composer": true,
+				style: {
+					display: "flex",
+					alignItems: "center",
+					justifyContent: "space-between",
+					gap: 12,
+					padding: "12px 16px",
+					borderRadius: 14,
+					border: "1px solid var(--dsw-alias-border-l2)",
+					background: "var(--dsw-alias-bg-layer-2)",
+					color: "var(--dsw-alias-label-primary)",
+					fontSize: 13
+				}
+			},
+				h("div", {
+					style: { display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }
 				},
 					h("span", {
 						style: {
-							flex: 1, minWidth: 0,
-							whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
-							color: "var(--dsw-alias-label-primary)"
-						},
-						title: row.title
-					}, row.title),
-					h("button", {
-						type: "button",
-						disabled: busyId !== null,
-						className: "dsh-unarchive-restore",
-						"data-unarchive-restore": row.id,
-						style: {
-							cursor: busyId === null ? "pointer" : "default",
 							flex: "none",
-							display: "inline-flex", alignItems: "center", gap: 4,
-							padding: "3px 8px",
-							borderRadius: 6,
-							border: "1px solid var(--dsw-alias-border-l2)",
-							background: "var(--dsw-alias-bg-layer-1)",
-							color: "var(--dsw-alias-label-secondary)",
-							fontSize: 11
-						},
-						onClick: () => restore(row.id)
-					},
-						h(RestoreIcon, { size: 12 }),
-						h("span", null, busyId === row.id ? t("restoring") : t("restore")))));
-				const empty = visible.length === 0
-					? h("div", { style: { padding: "10px 8px", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
-						t("panel.empty"))
-					: null;
-				panelBody = h("div", {
+							display: "inline-flex",
+							alignItems: "center",
+							color: "var(--dsw-alias-label-secondary)"
+						}
+					}, h(ArchiveIcon, { size: 16 })),
+					h("div", { style: { display: "flex", flexDirection: "column", gap: 2, minWidth: 0 } },
+						h("strong", { style: { fontSize: 13, fontWeight: 600, lineHeight: "18px" } }, t("readonly.title")),
+						h("span", {
+							style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", lineHeight: "17px" }
+						}, error !== null ? error : t("readonly.body"))
+					)
+				),
+				h("button", {
+					type: "button",
+					disabled: busy,
+					className: "dsh-unarchive-readonly-btn",
+					onClick: handleRestore,
 					style: {
-						maxHeight: "min(45vh, 380px)",
-						overflowY: "auto",
-						padding: "0 6px 8px",
-						display: "flex",
-						flexDirection: "column",
-						gap: 2
-					}
-				}, empty, listItems);
-			}
-
-			const searchBox = rows.length > 0
-				? h("input", {
-					type: "text",
-					value: query,
-					placeholder: t("search.placeholder"),
-					"aria-label": t("search.placeholder"),
-					style: {
-						margin: "0 10px 8px",
-						padding: "6px 10px",
+						flex: "none",
+						cursor: busy ? "default" : "pointer",
+						display: "inline-flex",
+						alignItems: "center",
+						gap: 6,
+						padding: "7px 14px",
 						borderRadius: 8,
 						border: "1px solid var(--dsw-alias-border-l2)",
 						background: "var(--dsw-alias-bg-layer-1)",
 						color: "var(--dsw-alias-label-primary)",
 						fontSize: 12,
-						outline: "none"
-					},
-					onChange: (e) => setQuery(e.target.value),
-					onKeyDown: (e) => { if (e.key === "Escape") setQuery(""); }
-				})
-				: null;
-
-			const header = h("div", {
-				style: {
-					display: "flex", alignItems: "center", justifyContent: "space-between",
-					padding: "10px 12px", fontSize: 13, fontWeight: 600
-				}
-			},
-				h("span", null, t("panel.title")),
-				h("span", {
-					style: { color: "var(--dsw-alias-label-secondary)", fontSize: 12, fontWeight: 400 }
-				}, rows.length === 0 ? "" : `${rows.length}`));
-
-			const panel = open ? h("div", {
-				style: panelStyle,
-				"data-unarchive-panel": true,
-				role: "dialog",
-				"aria-label": t("panel.title")
-			}, header, searchBox, panelBody,
-				error !== null && h("div", {
-					role: "alert",
-					style: { padding: "8px 12px", fontSize: 12, color: "var(--dsw-alias-state-error-primary)" }
-				}, error)) : null;
-
-			return h(Fragment, null,
-				open && h("div", {
-					style: { position: "fixed", inset: 0, zIndex: 59, background: "transparent" },
-					onClick: () => setOpen(false)
-				}),
-				h("button", {
-					ref: rootRef,
-					type: "button",
-					style: buttonStyle,
-					className: "dsh-unarchive-trigger",
-					title: t("footer.action"),
-					"aria-label": t("footer.action"),
-					"aria-expanded": open,
-					"data-unarchive-trigger": true,
-					onClick: () => setOpen((v) => !v)
-				}, h(ArchiveIcon, { size: wide ? 14 : 16 }),
-					wide && h("span", null, `${t("footer.action")}${rows.length > 0 ? ` · ${rows.length}` : ""}`)),
-				panel
+						fontWeight: 500,
+						whiteSpace: "nowrap",
+						transition: "background 120ms ease, border-color 120ms ease"
+					}
+				},
+					h(RestoreIcon, { size: 13 }),
+					h("span", null, busy ? t("restoring") : t("readonly.restore")))
 			);
 		}
 
@@ -324,16 +453,64 @@ window.__ModuleLoader__.load({
 		const inject = ["slots", "locale"];
 
 		/**
-		 * 注册入口：i18n + sidebar.footer.action 附加位。
+		 * 注册入口：i18n + sidebar.footer.action + conversation.composer 附加位。
 		 * @param ctx - client root context。
 		 */
 		function apply(ctx) {
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "session-unarchive: dictionaries");
+
+			const openSession = (sessionId) => {
+				const nav = ctx.get("uiWorkspace");
+				if (nav && typeof nav.openSession === "function") {
+					nav.openSession(sessionId);
+				}
+			};
+
+			const ArchivedPanel = createArchivedPanel(openSession);
+
 			ctx.slots.inject("sidebar.footer.action", () => ctx.slots.register({
 				name: "sidebar.footer.action",
 				id: "session-unarchive",
 				locale: NS
 			}, ArchivedPanel));
+
+			const isArchived = (sessionId) => {
+				if (typeof sessionId !== "string" || sessionId.length === 0) return false;
+				const workspaces = ctx.get("workspaces");
+				const ids = workspaces?.list?.getSnapshot?.()?.archivedSessionIds;
+				return Array.isArray(ids) && ids.includes(sessionId);
+			};
+
+			const registerReadOnlyComposer = () => ctx.slots.register({
+				name: "conversation.composer",
+				priority: -5,
+				locale: NS,
+				select: ({ sessionId }) => (isArchived(sessionId) ? { sessionId } : null)
+			}, ArchivedReadOnlyComposer);
+
+			// 监听 workspaces.list 中 archivedSessionIds 的变化，变化时重注册
+			// conversation.composer，确保恢复会话后 ConversationContent 立即重新评估
+			// renderSlotChain 并解除只读接管，原输入框立即可用。
+			ctx.slots.inject("conversation.composer", () => {
+				let disposeSlot = registerReadOnlyComposer();
+				const workspaces = ctx.get("workspaces");
+				const listStore = workspaces?.list;
+				let prevKey = (listStore?.getSnapshot?.()?.archivedSessionIds ?? []).join(",");
+				let unsub = null;
+				if (listStore && typeof listStore.subscribe === "function") {
+					unsub = listStore.subscribe(() => {
+						const nextKey = (listStore.getSnapshot?.()?.archivedSessionIds ?? []).join(",");
+						if (nextKey === prevKey) return;
+						prevKey = nextKey;
+						disposeSlot?.();
+						disposeSlot = registerReadOnlyComposer();
+					});
+				}
+				return () => {
+					unsub?.();
+					disposeSlot?.();
+				};
+			});
 		}
 
 		exports.apply = apply;
