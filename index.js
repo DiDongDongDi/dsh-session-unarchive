@@ -118,6 +118,23 @@ function extractTextFromValue(value, depth = 0) {
   return '';
 }
 
+/** 预览中不展示 DSH 注入的系统提示块。 */
+function stripSystemPromptBlocks(text) {
+  return String(text)
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder\s*>/gi, '')
+    .replace(/<system-prompt\b[^>]*>[\s\S]*?<\/system-prompt\s*>/gi, '')
+    .replace(/<system-message\b[^>]*>[\s\S]*?<\/system-message\s*>/gi, '')
+    .trim();
+}
+
+/** 判断消息是否是系统/开发者元消息，而不是用户可见对话。 */
+function isSystemMessage(payload, item, roleRaw) {
+  const role = String(roleRaw).toLowerCase();
+  if (role.includes('system') || role.includes('developer')) return true;
+  const kind = String(payload?.kind ?? payload?.type ?? item?.kind ?? item?.type ?? '').toLowerCase();
+  return kind.includes('system') || kind.includes('developer');
+}
+
 /**
  * 从 readSurface / readSession 快照中提取只读预览消息列表：
  *   - 保留用户消息；
@@ -153,6 +170,7 @@ function extractPreviewMessages(snapshot) {
       payload?.message?.role ??
       (typeof item.type === 'string' ? item.type : '') ??
       (typeof item.kind === 'string' ? item.kind : '');
+    if (isSystemMessage(payload, item, roleRaw)) continue;
     const lower = String(roleRaw).toLowerCase();
 
     let role = null;
@@ -163,7 +181,9 @@ function extractPreviewMessages(snapshot) {
     }
     if (role === null) continue;
 
-    const text = extractTextFromValue(payload?.content ?? payload?.message ?? payload ?? item).trim();
+    const text = stripSystemPromptBlocks(
+      extractTextFromValue(payload?.content ?? payload?.message ?? payload ?? item)
+    );
     if (!text) continue;
 
     const timestamp = item.timestamp ?? item.createdAt ?? payload?.timestamp ?? null;
