@@ -1,22 +1,21 @@
 // dsh-session-unarchive — host half（纯插件实现，零文件补丁）
 //
-// 为 dsh Web GUI 补齐「已归档会话 → 恢复」能力。与旧版（boot-time patcher +
-// 文件补丁）不同，本插件不修改任何 dsh 安装文件：
+// 为 dsh Web GUI 补齐「已归档会话 → 只读预览 / 恢复」能力。与旧版（boot-time
+// patcher + 文件补丁）不同，本插件不修改任何 dsh 安装文件：
 //   - 恢复操作直接调用 workspace registry 的运行时方法（enqueueOperation /
 //     requireState / setState，与内置 archiveSession 同构），setState 持久化
 //     写盘；随后 apiproxy 的 workspace 流自动检测状态变化并广播
 //     host/archived-sessions-changed 事件，内置 UI 与 client store 自动同步。
-//   - 提供两个 HTTP 端点（webServer.register，同源 /api/ 前缀）：
-//       POST /api/session-unarchive/restore  { sessionId } → 恢复一个会话
-//       GET  /api/session-unarchive/list              → 已归档会话清单（兜底/调试）
+//   - 提供三个 HTTP 端点（webServer.register，同源 /api/ 前缀）：
+//       POST /api/session-unarchive/restore               { sessionId } → 恢复一个会话
+//       GET  /api/session-unarchive/list                                → 已归档会话清单
+//       GET  /api/session-unarchive/preview?sessionId=...               → 只读预览会话消息
 //   - dsh 升级不会覆盖本插件（位于 $DSH_HOME/profiles/web/plugins）。
 //     若上游重构 registry 内部方法，端点返回 500 并给出明确提示，不会破坏 dsh。
-//
-// 校验基准：registry 实例必须暴露 enqueueOperation/requireState/setState
-// （rc.6+ 编译产物均为普通实例方法），缺失即视为不兼容。
 
 const PATH_RESTORE = '/api/session-unarchive/restore';
 const PATH_LIST = '/api/session-unarchive/list';
+const PATH_PREVIEW = '/api/session-unarchive/preview';
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -56,6 +55,87 @@ function writeJson(res, status, payload) {
     'cache-control': 'no-store'
   });
   res.end(body);
+}
+
+/** 从各种可能的 DSH 消息/内容块结构中提取可读文本。 */
+function extractTextFromValue(value, depth = 0) {
+  if (depth > 6 || value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    const parts = [];
+    for (const item of value) {
+      if (item && typeof item === 'object') {
+        const kind = item.type ?? item.kind;
+        if (kind === 'tool_use' || kind === 'tool-call' || kind === 'tool_call') {
+          const name = item.name ?? item.toolName ?? 'tool';
+          parts.push(`[工具调用: ${name}]`);
+          continue;
+        }
+        if (kind === 'tool_result' || kind === 'tool-result') {
+          continue;
+        }
+        if (kind === 'thinking' || kind === 'reasoning') {
+          continue;
+        }
+      }
+      const text = extractTextFromValue(item, depth + 1);
+      if (text) parts.push(text);
+    }
+    return parts.join('\n').trim();
+  }
+  if (typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.content === 'string') return value.content;
+    if (Array.isArray(value.content)) return extractTextFromValue(value.content, depth + 1);
+    if (Array.isArray(value.parts)) return extractTextFromValue(value.parts, depth + 1);
+    if (typeof value.message === 'string') return value.message;
+    if (value.message && typeof value.message === 'object') return extractTextFromValue(value.message, depth + 1);
+    if (value.data && typeof value.data === 'object') return extractTextFromValue(value.data, depth + 1);
+  }
+  return '';
+}
+
+/** 从 readSurface / readSession 快照中提取只读预览消息列表。 */
+function extractPreviewMessages(snapshot) {
+  const rawList =
+    (Array.isArray(snapshot?.surface?.messages) && snapshot.surface.messages) ||
+    (Array.isArray(snapshot?.messages) && snapshot.messages) ||
+    (Array.isArray(snapshot?.entries) && snapshot.entries) ||
+    (Array.isArray(snapshot?.events) && snapshot.events) ||
+    [];
+
+  const messages = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const payload = item.event ?? item.data ?? item;
+    const roleRaw =
+      payload?.role ??
+      item.role ??
+      payload?.message?.role ??
+      (typeof item.type === 'string' ? item.type : '') ??
+      (typeof item.kind === 'string' ? item.kind : '');
+    const lower = String(roleRaw).toLowerCase();
+
+    let role = null;
+    if (lower === 'user' || lower.includes('user')) {
+      role = 'user';
+    } else if (lower === 'assistant' || lower.includes('assistant')) {
+      role = 'assistant';
+    }
+    if (role === null) continue;
+
+    const text = extractTextFromValue(payload?.content ?? payload?.message ?? payload ?? item);
+    if (!text) continue;
+
+    const timestamp = item.timestamp ?? item.createdAt ?? payload?.timestamp ?? null;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.text = `${prev.text}\n\n${text}`;
+    } else {
+      messages.push({ role, text, timestamp });
+    }
+  }
+  return messages;
 }
 
 export const name = 'session-unarchive';
@@ -150,5 +230,55 @@ export function apply(ctx) {
     }
   }));
 
-  console.log(`[dsh-session-unarchive] host ready: ${PATH_RESTORE} ${registryCapable ? '(registry OK)' : '(registry API MISSING)'}`);
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: PATH_PREVIEW,
+    handler: async (req, res) => {
+      try {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          writeJson(res, 405, { ok: false, error: 'method not allowed (use GET)' });
+          return;
+        }
+        const url = new URL(req.url ?? '', 'http://localhost');
+        const sessionId = url.searchParams.get('sessionId') ?? '';
+        if (sessionId.length === 0 || sessionId.length > 200) {
+          writeJson(res, 400, { ok: false, error: 'sessionId query parameter is required' });
+          return;
+        }
+        const sessionQuery = ctx.get('sessionQuery');
+        if (!sessionQuery) {
+          writeJson(res, 503, { ok: false, error: 'sessionQuery service unavailable' });
+          return;
+        }
+
+        let title = sessionId;
+        try {
+          const readTitle = await sessionQuery.readTitle?.(sessionId);
+          if (typeof readTitle === 'string' && readTitle.length > 0) title = readTitle;
+        } catch {
+          // ignore title read failure
+        }
+
+        let messages = [];
+        if (typeof sessionQuery.readSurface === 'function') {
+          try {
+            const surface = await sessionQuery.readSurface(sessionId);
+            messages = extractPreviewMessages(surface);
+          } catch {
+            messages = [];
+          }
+        }
+        if (messages.length === 0 && typeof sessionQuery.readSession === 'function') {
+          const snapshot = await sessionQuery.readSession(sessionId);
+          messages = extractPreviewMessages(snapshot);
+        }
+
+        writeJson(res, 200, { ok: true, sessionId, title, messages });
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }));
+
+  console.log(`[dsh-session-unarchive] host ready: ${PATH_RESTORE}, ${PATH_PREVIEW} ${registryCapable ? '(registry OK)' : '(registry API MISSING)'}`);
 }
