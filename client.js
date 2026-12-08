@@ -228,9 +228,9 @@ window.__ModuleLoader__.load({
 				return () => window.removeEventListener("keydown", onKeyDown);
 			}, [onClose]);
 
-			/** 轻量渲染行内代码与加粗，保持纯 React 元素无 innerHTML。 */
+			/** 轻量渲染行内代码、加粗与链接，保持纯 React 元素无 innerHTML。 */
 			const renderInline = (text, keyPrefix) => {
-				const tokens = String(text).split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+				const tokens = String(text).split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g);
 				return tokens.map((part, idx) => {
 					if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
 						return h("code", {
@@ -247,11 +247,137 @@ window.__ModuleLoader__.load({
 					if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
 						return h("strong", { key: `${keyPrefix}-${idx}`, style: { fontWeight: 600 } }, part.slice(2, -2));
 					}
+					const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+					if (linkMatch) {
+						return h("a", {
+							key: `${keyPrefix}-${idx}`,
+							href: linkMatch[2],
+							target: "_blank",
+							rel: "noopener noreferrer",
+							style: { color: "var(--dsw-alias-brand-primary, #2563eb)", textDecoration: "underline" }
+						}, linkMatch[1]);
+					}
 					return part;
 				});
 			};
 
-			/** 轻量渲染助手回复（代码块 + 段落），贴近 DSH 原生消息风格。 */
+			const splitTableRow = (line) => {
+				const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+				return trimmed.split("|").map((cell) => cell.trim());
+			};
+
+			const isTableSeparator = (line) => {
+				const trimmed = line.trim();
+				if (!trimmed.includes("-")) return false;
+				const cells = splitTableRow(trimmed);
+				return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+			};
+
+			/** 将非代码块文本拆分为表格、标题与普通段落。 */
+			const renderTextBlocks = (seg, keyPrefix) => {
+				const lines = String(seg).split("\n");
+				const nodes = [];
+				let textBuf = [];
+				const flushText = (idx) => {
+					if (textBuf.length === 0) return;
+					const content = textBuf.join("\n");
+					textBuf = [];
+					if (content.trim() === "") return;
+					nodes.push(h("div", {
+						key: `${keyPrefix}-p-${idx}`,
+						style: { whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "4px 0" }
+					}, renderInline(content, `${keyPrefix}-in-${idx}`)));
+				};
+
+				let i = 0;
+				while (i < lines.length) {
+					const line = lines[i];
+					// Markdown 表格：当前行含 | 且下一行是分隔线
+					if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+						flushText(i);
+						const headers = splitTableRow(line);
+						i += 2;
+						const rows = [];
+						while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+							rows.push(splitTableRow(lines[i]));
+							i += 1;
+						}
+						nodes.push(h("div", {
+							key: `${keyPrefix}-tbl-${i}`,
+							style: {
+								margin: "10px 0",
+								overflowX: "auto",
+								borderRadius: 8,
+								border: "1px solid var(--dsw-alias-border-l1)"
+							}
+						},
+							h("table", {
+								style: {
+									width: "100%",
+									borderCollapse: "collapse",
+									fontSize: 13,
+									lineHeight: 1.55,
+									background: "var(--dsw-alias-bg-layer-1)",
+									color: "var(--dsw-alias-label-primary)"
+								}
+							},
+								h("thead", null,
+									h("tr", null, headers.map((cell, ci) => h("th", {
+										key: ci,
+										style: {
+											textAlign: "left",
+											fontWeight: 600,
+											padding: "8px 10px",
+											background: "var(--dsw-alias-bg-module-platform)",
+											borderBottom: "1px solid var(--dsw-alias-border-l1)",
+											borderRight: ci < headers.length - 1 ? "1px solid var(--dsw-alias-border-l1)" : "none",
+											whiteSpace: "nowrap"
+										}
+									}, renderInline(cell, `${keyPrefix}-th-${i}-${ci}`))))
+								),
+								h("tbody", null, rows.map((row, ri) => h("tr", { key: ri },
+									headers.map((_, ci) => h("td", {
+										key: ci,
+										style: {
+											padding: "7px 10px",
+											verticalAlign: "top",
+											borderBottom: ri < rows.length - 1 ? "1px solid var(--dsw-alias-border-l1)" : "none",
+											borderRight: ci < headers.length - 1 ? "1px solid var(--dsw-alias-border-l1)" : "none",
+											wordBreak: "break-word"
+										}
+									}, renderInline(row[ci] ?? "", `${keyPrefix}-td-${i}-${ri}-${ci}`)))
+								)))
+							)));
+						continue;
+					}
+
+					// Markdown 标题
+					const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+					if (headingMatch) {
+						flushText(i);
+						const level = headingMatch[1].length;
+						const sizes = { 1: 18, 2: 16, 3: 15, 4: 14 };
+						nodes.push(h("div", {
+							key: `${keyPrefix}-h-${i}`,
+							style: {
+								fontSize: sizes[level] ?? 14,
+								fontWeight: 600,
+								margin: "12px 0 6px",
+								lineHeight: 1.4
+							}
+						}, renderInline(headingMatch[2], `${keyPrefix}-hi-${i}`)));
+						i += 1;
+						continue;
+					}
+
+					textBuf.push(line);
+					i += 1;
+				}
+				flushText(lines.length);
+				return nodes;
+			};
+
+			/** 轻量渲染助手回复（代码块 + 表格 + 标题 + 段落），贴近 DSH 原生消息风格。 */
 			const renderAssistantText = (text) => {
 				const segments = String(text).split(/(```[\s\S]*?```)/g);
 				return segments.map((seg, i) => {
@@ -273,10 +399,7 @@ window.__ModuleLoader__.load({
 						}, h("code", null, inner));
 					}
 					if (!seg) return null;
-					return h("div", {
-						key: `txt-${i}`,
-						style: { whiteSpace: "pre-wrap", wordBreak: "break-word" }
-					}, renderInline(seg, `in-${i}`));
+					return h(Fragment, { key: `txt-${i}` }, renderTextBlocks(seg, `blk-${i}`));
 				});
 			};
 
