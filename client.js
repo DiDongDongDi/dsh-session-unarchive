@@ -31,6 +31,9 @@ window.__ModuleLoader__.load({
 				".dsh-unarchive-row:hover{background:var(--dsw-alias-interactive-bg-hover)!important}",
 				".dsh-unarchive-restore:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important;border-color:var(--dsw-alias-border-l3)!important}",
 				".dsh-unarchive-close:hover{background:var(--dsw-alias-interactive-bg-hover)!important;color:var(--dsw-alias-label-primary)!important}",
+				".dsh-unarchive-tab{cursor:pointer;border:none;border-radius:999px;padding:2px 8px;font-size:11px;line-height:16px;white-space:nowrap;transition:background .1s ease,color .1s ease;background:transparent;color:var(--dsw-alias-label-secondary)}",
+				".dsh-unarchive-tab:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
+				".dsh-unarchive-tab[data-active=\"true\"]{background:var(--dsw-alias-interactive-bg-hover-solid, var(--dsw-alias-interactive-bg-hover));color:var(--dsw-alias-label-primary);font-weight:500}",
 				".dsh-unarchive-scroll{scrollbar-width:auto;scrollbar-color:var(--dsw-alias-border-l3) transparent}",
 				".dsh-unarchive-scroll::-webkit-scrollbar{width:10px;height:10px}",
 				".dsh-unarchive-scroll::-webkit-scrollbar-track{background:transparent}",
@@ -57,7 +60,10 @@ window.__ModuleLoader__.load({
 			"preview.restore": "恢复并打开对话",
 			"role.user": "我",
 			"role.assistant": "助手",
-			"close": "关闭"
+			"close": "关闭",
+			"origin.all": "全部",
+			"origin.local": "本机",
+			"origin.remote": "其他设备"
 		};
 		const en = {
 			"footer.action": "Archived",
@@ -76,7 +82,10 @@ window.__ModuleLoader__.load({
 			"preview.restore": "Restore & Open",
 			"role.user": "You",
 			"role.assistant": "Assistant",
-			"close": "Close"
+			"close": "Close",
+			"origin.all": "All",
+			"origin.local": "This device",
+			"origin.remote": "Other device"
 		};
 
 		async function postRestore(sessionId) {
@@ -610,26 +619,77 @@ window.__ModuleLoader__.load({
 				const [busyId, setBusyId] = useState(null);
 				const [error, setError] = useState(null);
 				const [query, setQuery] = useState("");
+				const [origins, setOrigins] = useState(null);
+				const [originFilter, setOriginFilter] = useState("all");
 				const [previewSession, setPreviewSession] = useState(null);
 				const rootRef = useRef(null);
 				const [anchor, setAnchor] = useState(null);
 
+				useEffect(() => {
+					if (!open) return;
+					let cancelled = false;
+					fetch("/api/chatsync/session-origins")
+						.then((res) => (res.ok ? res.json() : null))
+						.then((data) => {
+							if (!cancelled && data && data.ok) setOrigins(data);
+						})
+						.catch(() => {});
+					return () => { cancelled = true; };
+				}, [open]);
+
 				const rows = useMemo(() => {
 					const set = new Set(archivedIds ?? []);
+					const sessionOrigins = origins?.sessions ?? null;
 					const out = [];
 					for (const id of sessions.ids) {
 						const summary = sessions.byId[id];
 						if (summary !== void 0 && !summary.blank && summary.origin !== "subagent" && set.has(id)) {
+							const info = sessionOrigins?.[id];
+							const isLocal = info ? info.isLocal !== false : true;
+							const deviceId = isLocal ? "local" : (info?.deviceId || "remote-other");
+							const deviceName = isLocal
+								? t("origin.local")
+								: (info?.deviceName || t("origin.remote"));
 							out.push({
 								id,
 								title: summary.displayTitle ?? summary.title ?? id,
-								updatedAt: summary.updatedAt ?? 0
+								updatedAt: summary.updatedAt ?? 0,
+								isLocal,
+								deviceId,
+								deviceName
 							});
 						}
 					}
 					out.sort((a, b) => b.updatedAt - a.updatedAt);
 					return out;
-				}, [sessions, archivedIds]);
+				}, [sessions, archivedIds, origins, t]);
+
+				const originTabs = useMemo(() => {
+					const remoteMap = new Map();
+					let localCount = 0;
+					for (const row of rows) {
+						if (row.isLocal) {
+							localCount += 1;
+						} else {
+							const prev = remoteMap.get(row.deviceId);
+							if (prev) prev.count += 1;
+							else remoteMap.set(row.deviceId, { key: `device:${row.deviceId}`, label: row.deviceName, count: 1 });
+						}
+					}
+					if (remoteMap.size === 0) return [];
+					const remotes = [...remoteMap.values()].sort((a, b) => a.label.localeCompare(b.label, "zh-Hans-CN"));
+					return [
+						{ key: "all", label: t("origin.all"), count: rows.length },
+						{ key: "local", label: t("origin.local"), count: localCount },
+						...remotes
+					];
+				}, [rows, t]);
+
+				useEffect(() => {
+					if (originFilter !== "all" && !originTabs.some((tab) => tab.key === originFilter)) {
+						setOriginFilter("all");
+					}
+				}, [originFilter, originTabs]);
 
 				// 全部恢复（或面板打开期间列表被外部清空）时自动收起。
 				useEffect(() => {
@@ -672,7 +732,13 @@ window.__ModuleLoader__.load({
 				};
 
 				const trimmed = query.trim().toLowerCase();
-				const visible = trimmed === "" ? rows : rows.filter((row) => row.title.toLowerCase().includes(trimmed));
+				const byOrigin = originFilter === "all"
+					? rows
+					: originFilter === "local"
+						? rows.filter((row) => row.isLocal)
+						: rows.filter((row) => !row.isLocal && `device:${row.deviceId}` === originFilter);
+				const visible = trimmed === "" ? byOrigin : byOrigin.filter((row) => row.title.toLowerCase().includes(trimmed));
+				const showOriginBadge = originTabs.length > 0 && originFilter === "all";
 
 				const buttonStyle = {
 					cursor: "pointer",
@@ -697,7 +763,7 @@ window.__ModuleLoader__.load({
 				const panelStyle = {
 					position: "fixed",
 					zIndex: 60,
-					width: 288,
+					width: 340,
 					maxWidth: "calc(100vw - 16px)",
 					left: anchor?.left ?? 12,
 					bottom: anchor?.bottom ?? 48,
@@ -746,6 +812,22 @@ window.__ModuleLoader__.load({
 								color: "var(--dsw-alias-label-primary)"
 							}
 						}, row.title),
+						showOriginBadge && h("span", {
+							style: {
+								flex: "none",
+								maxWidth: 92,
+								whiteSpace: "nowrap",
+								overflow: "hidden",
+								textOverflow: "ellipsis",
+								padding: "1px 6px",
+								borderRadius: 999,
+								background: "var(--dsw-alias-interactive-bg-hover)",
+								color: "var(--dsw-alias-label-secondary)",
+								fontSize: 10,
+								lineHeight: "15px"
+							},
+							title: row.deviceName
+						}, row.deviceName),
 						h("button", {
 							type: "button",
 							disabled: busyId !== null,
@@ -818,12 +900,33 @@ window.__ModuleLoader__.load({
 						style: { color: "var(--dsw-alias-label-secondary)", fontSize: 12, fontWeight: 400 }
 					}, rows.length === 0 ? "" : `${rows.length}`));
 
+				const originFilterBar = originTabs.length > 0
+					? h("div", {
+						role: "tablist",
+						"aria-label": t("panel.title"),
+						style: {
+							display: "flex",
+							flexWrap: "wrap",
+							gap: 4,
+							padding: "0 10px 8px"
+						}
+					}, originTabs.map((tab) => h("button", {
+						key: tab.key,
+						type: "button",
+						role: "tab",
+						"aria-selected": originFilter === tab.key,
+						"data-active": originFilter === tab.key ? "true" : "false",
+						className: "dsh-unarchive-tab",
+						onClick: () => setOriginFilter(tab.key)
+					}, `${tab.label} · ${tab.count}`)))
+					: null;
+
 				const panel = open ? h("div", {
 					style: panelStyle,
 					"data-unarchive-panel": true,
 					role: "dialog",
 					"aria-label": t("panel.title")
-				}, header, searchBox, panelBody,
+				}, header, searchBox, originFilterBar, panelBody,
 					error !== null && h("div", {
 						role: "alert",
 						style: { padding: "8px 12px", fontSize: 12, color: "var(--dsw-alias-state-error-primary)" }
